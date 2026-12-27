@@ -909,29 +909,128 @@
   const JSONBIN_URL = 'https://api.jsonbin.io/v3/b';
   let data = { entries: [] };
 
-  async function cloudLoad() {
-    try {
-      const r = await fetch(`${JSONBIN_URL}/${JSONBIN_BIN_ID}/latest`, {
-        headers: { 'X-Master-Key': JSONBIN_KEY }
-      });
-      const d = await r.json();
-      data = d.record || { entries: [] };
-    } catch(e) {
-      data = JSON.parse(localStorage.getItem('pizza_tracker') || '{"entries":[]}');
-    }
-    if (tab === 'rating') renderRatingPanel();
-    else refreshAll();
+  // --- Надёжное сохранение: всё, что не дошло до облака, хранится на устройстве ---
+  let cloudReady = false;
+  let cloudError = '';
+  let cloudQueue = Promise.resolve();
+
+  function lsGet(key, def) {
+    try { const v = JSON.parse(localStorage.getItem(key)); return v || def; } catch(e) { return def; }
+  }
+  function lsSet(key, val) {
+    try { localStorage.setItem(key, JSON.stringify(val)); return true; } catch(e) { return false; }
+  }
+  function getPending() {
+    const p = lsGet('pizza_pending', {});
+    return { add: p.add || [], del: p.del || [] };
+  }
+  function pendingCount() { const p = getPending(); return p.add.length + p.del.length; }
+  function queueAdd(entry) { const p = getPending(); p.add.push(entry); return lsSet('pizza_pending', p); }
+  function queueDelete(id) {
+    const p = getPending();
+    p.add = p.add.filter(e => e.id !== id);
+    p.del.push(id);
+    return lsSet('pizza_pending', p);
+  }
+  function applyPending(entries) {
+    const p = getPending();
+    const ids = new Set(entries.map(e => e.id));
+    return entries.concat(p.add.filter(e => !ids.has(e.id))).filter(e => !p.del.includes(e.id));
   }
 
-  async function cloudSave() {
-    localStorage.setItem('pizza_tracker', JSON.stringify(data));
+  function showSyncStatus() {
+    let el = document.getElementById('sync-status');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'sync-status';
+      el.style.cssText = 'display:none;margin:12px 16px;padding:12px 14px;border-radius:10px;border:1px solid var(--red);color:var(--red);font-size:13px;line-height:1.5;';
+      const stats = document.querySelector('.stats');
+      stats.parentNode.insertBefore(el, stats);
+    }
+    if (!cloudError) { el.style.display = 'none'; return; }
+    el.textContent = '⚠️ Облако: ' + cloudError + '. Не отправлено: ' + pendingCount() + '. ';
+    const b = document.createElement('button');
+    b.textContent = 'Повторить';
+    b.style.cssText = 'margin-left:6px;padding:4px 10px;border-radius:6px;border:1px solid var(--red);background:transparent;color:var(--red);cursor:pointer;';
+    b.onclick = () => cloudReady ? cloudSave() : cloudLoad();
+    el.appendChild(b);
+    el.style.display = 'block';
+  }
+
+  async function cloudRequest(path, options) {
+    let r;
+    try { r = await fetch(`${JSONBIN_URL}/${JSONBIN_BIN_ID}${path}`, options); }
+    catch(e) { throw new Error('нет связи с JSONBin'); }
+    let d = null;
+    try { d = await r.json(); } catch(e) {}
+    if (!r.ok) throw new Error('ошибка ' + r.status + (d && d.message ? ' — ' + d.message : ''));
+    return d;
+  }
+
+  async function doLoad() {
+    const local = lsGet('pizza_tracker', { entries: [] });
+    const localEntries = Array.isArray(local.entries) ? local.entries : [];
     try {
-      await fetch(`${JSONBIN_URL}/${JSONBIN_BIN_ID}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json', 'X-Master-Key': JSONBIN_KEY },
-        body: JSON.stringify(data)
-      });
-    } catch(e) { console.log('Cloud save error:', e); }
+      const d = await cloudRequest('/latest', { headers: { 'X-Master-Key': JSONBIN_KEY } });
+      if (!d || !d.record || !Array.isArray(d.record.entries)) throw new Error('неожиданный ответ JSONBin');
+
+      // Один раз: предложить вернуть записи, которые старая версия сохранила только на устройстве
+      if (!localStorage.getItem('pizza_recovery_done')) {
+        const p = getPending();
+        const known = new Set(d.record.entries.map(e => e.id).concat(p.add.map(e => e.id), p.del));
+        const lost = localEntries.filter(e => !known.has(e.id));
+        if (lost.length) {
+          lsSet('pizza_tracker_backup', local);
+          const list = lost.slice(-8).map(e => e.date + ' · ' + (e.type === 'expense' ? 'расход' : 'выручка') + ' · ' + e.amount + ' €').join('\n');
+          if (confirm('На этом устройстве есть записи, которых нет в облаке: ' + lost.length + '\n\n' + list + '\n\nДобавить их? (Если вы удалили их на другом устройстве, нажмите «Отмена»)')) lost.forEach(queueAdd);
+        }
+        localStorage.setItem('pizza_recovery_done', '1');
+      }
+
+      data = { ...d.record, entries: applyPending(d.record.entries) };
+      cloudReady = true;
+      cloudError = '';
+      lsSet('pizza_tracker', data);
+    } catch(e) {
+      cloudReady = false;
+      cloudError = e.message;
+      data = { ...local, entries: applyPending(localEntries) };
+    }
+    refreshAll();
+  }
+
+  async function doSave() {
+    // Пока облако не прочитано, ничего в него не пишем, чтобы не затереть данные
+    if (!cloudReady) await doLoad();
+    if (cloudReady && pendingCount()) {
+      const sent = getPending();
+      // Пустые списки товаров не отправляем: они только занимают место
+      const body = JSON.stringify(data, (k, v) => (k === 'items' && Array.isArray(v) && !v.length) ? undefined : v);
+      try {
+        await cloudRequest('', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', 'X-Master-Key': JSONBIN_KEY },
+          body
+        });
+        const addIds = new Set(sent.add.map(e => e.id));
+        const now = getPending();
+        lsSet('pizza_pending', { add: now.add.filter(e => !addIds.has(e.id)), del: now.del.filter(id => !sent.del.includes(id)) });
+        cloudError = '';
+      } catch(e) {
+        cloudError = e.message + ' (размер базы ' + Math.round(new Blob([body]).size / 1024) + ' КБ)';
+      }
+    }
+    showSyncStatus();
+    return cloudReady && !cloudError;
+  }
+
+  function cloudSave() {
+    cloudQueue = cloudQueue.then(doSave, doSave);
+    return cloudQueue;
+  }
+  function cloudLoad() {
+    cloudReady = false;
+    return cloudSave();
   }
 
   // Set today as default date
@@ -943,8 +1042,19 @@
   document.getElementById('exp-date').value = todayStr();
 
   function save() {
-    cloudSave();
+    lsSet('pizza_tracker', data);
     refreshAll();
+    return cloudSave();
+  }
+
+  function saveEntry(entry, okText) {
+    const stored = queueAdd(entry);
+    data.entries.push(entry);
+    save().then(ok => {
+      if (ok) alert(okText);
+      else if (stored) alert('⚠️ Запись сохранена только на этом устройстве.\nОблако: ' + cloudError);
+      else alert('❌ Запись НЕ сохранена.\nОблако: ' + cloudError);
+    });
   }
 
   function addRevenue() {
@@ -958,14 +1068,13 @@
 
     if (!date || isNaN(amount) || amount <= 0) return alert('Введите дату и сумму');
 
-    data.entries.push({ id: Date.now(), type: 'revenue', date, amount, pizzas, pizzasM, pizzasL, pasta, note });
+    const entry = { id: Date.now(), type: 'revenue', date, amount, pizzas, pizzasM, pizzasL, pasta, note };
     document.getElementById('rev-amount').value = '';
     document.getElementById('rev-pizzas-m').value = '';
     document.getElementById('rev-pizzas-l').value = '';
     document.getElementById('rev-pasta').value = '';
     document.getElementById('rev-note').value = '';
-    save();
-    alert('✅ Выручка записана!');
+    saveEntry(entry, '✅ Выручка записана!');
   }
 
   // RECEIPT SCAN via Claude AI (image + PDF)
@@ -1094,16 +1203,16 @@
 
     if (!date || isNaN(amount) || amount <= 0) return alert('Введите дату и сумму');
 
-    data.entries.push({ id: Date.now(), type: 'expense', date, amount, cat, desc, items: window._lastScannedItems || [] });
+    const entry = { id: Date.now(), type: 'expense', date, amount, cat, desc, items: window._lastScannedItems || [] };
     window._lastScannedItems = [];
     document.getElementById('exp-amount').value = '';
     document.getElementById('exp-desc').value = '';
-    save();
-    alert('✅ Расход записан!');
+    saveEntry(entry, '✅ Расход записан!');
   }
 
   function deleteEntry(id) {
     if (!confirm('Удалить запись?')) return;
+    queueDelete(id);
     data.entries = data.entries.filter(e => e.id !== id);
     save();
   }
